@@ -299,14 +299,17 @@ For startup before login, enable user lingering with `loginctl enable-linger "$U
 
 ## Install the Hermes skill
 
-From this checkout, install the skill in the Hermes profile that operates the Linux bridge. Set `HERMES_HOME` to the desired profile directory for a named profile.
+On the Linux bridge host, install the skill from this repository into the Hermes profile that operates the bridge. Robot on Starforge uses `default`. Substitute your profile name on another installation.
 
 ```sh
-skill_dir="${HERMES_HOME:-$HOME/.hermes}/skills/devops/voicebridge"
-install -Dm644 skills/voicebridge/SKILL.md "$skill_dir/SKILL.md"
-install -Dm755 skills/voicebridge/scripts/status.py "$skill_dir/scripts/status.py"
-hermes skills list --enabled-only
-python3 "$skill_dir/scripts/status.py"
+hermes -p default skills install windoze95/satellite-voice-bridge/skills/voicebridge --category devops
+```
+
+Hermes installs the instructions and status script together and records their GitHub revision. To check for a newer version and apply it, run these commands.
+
+```sh
+hermes -p default skills check voicebridge
+hermes -p default skills update voicebridge
 ```
 
 Ask Hermes “Is the voice bridge working?” or “Why did the M5 button stop working?” The helper reports the live systemd invocation, Home Assistant connection, and the latest ownership evidence for each device.
