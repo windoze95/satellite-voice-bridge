@@ -1,12 +1,14 @@
 # satellite-voice-bridge
 
-Low-latency voice control for Home Assistant: a [FutureProofHomes Satellite1](https://futureproofhomes.net/) does on-device wake-word detection and streams command audio over the LAN to this bridge, which streams it to the OpenAI Realtime API with **function calling enabled and no audio output** — there is no speaker and no TTS. The model decides what it heard, a local policy engine authorizes it, and the bridge executes it against Home Assistant. The response to "turn on the kitchen lights" is the kitchen lights turning on.
+Control Home Assistant by saying “Hey Robot” to a Satellite1 or holding the front button on an M5Stack StickS3. Both send microphone audio to an always-on bridge over the encrypted ESPHome API. The bridge sends audio to OpenAI Realtime, checks the proposed action against a local policy, and calls Home Assistant. A short press on the StickS3 can toggle a configured light directly.
+
+This repository includes the bridge, both firmware projects, Linux and macOS deployment files, and a Hermes operations skill. [Satellite1 firmware](firmware/README.md) · [StickS3 firmware](firmware/sticks3/README.md) · [Hermes skill](skills/voicebridge/SKILL.md)
 
 ```
-Satellite1 (wake word, mics, XMOS)
+Satellite1 (wake word) or M5Stack StickS3 (push-to-talk)
       │ PCM16 audio over ESPHome native API
       ▼
-voicebridge (this repo, always-on Mac)
+voicebridge (always-on host)
       │ audio ──────────────► OpenAI Realtime (text + function-call output only)
       │ ◄─── control_device(…, tone) · dismiss(reason, tone) · delegate(request)
       │                                             │
@@ -36,39 +38,36 @@ bridge never has to infer "was that a command?" from a vocabulary list.
 - ✅ Local mood composer: the model names a mood, the bridge decides which bulb
   does what.
 - ✅ Follow-up window: keep talking for a few seconds with no second wake word.
-- ✅ Satellite reconnect: a device reboot or Wi-Fi blip re-claims the audio
-  subscription instead of leaving the bridge connected but deaf.
+- The bridge verifies microphone ownership at connection time. If another session
+  holds the microphone, it retries on the same socket with a delay capped at 30 seconds.
 
 ## Quickstart
 
-Requires Node ≥ 22 and (for the audio path) `ffmpeg` on PATH.
+Use Node 24 LTS, npm and ffmpeg. Run the following from a fresh checkout. The Linux user service expects the checkout at `~/voicebridge`.
 
 ```
-git clone https://github.com/windoze95/satellite-voice-bridge.git
-cd satellite-voice-bridge
+git clone https://github.com/windoze95/satellite-voice-bridge.git "$HOME/voicebridge"
+cd "$HOME/voicebridge"
 npm ci
-cp .env.example .env               # fill in OPENAI_API_KEY, HA_URL, HA_TOKEN
-cp voicebridge.example.yaml voicebridge.yaml
+install -m 600 .env.example .env
+install -m 600 voicebridge.example.yaml voicebridge.yaml
 npm run build
-
-node dist/index.js doctor          # every dependency checked, ✓/✗
-node dist/index.js text "turn on the kitchen lights" --dry-run
-node dist/index.js text "hit the lights" --dry-run
-node dist/index.js text "set the mood in the office" --dry-run
-node dist/index.js text "make the office purple at 60 percent" --dry-run
-node dist/index.js text "set the office to warm white over five seconds" --dry-run
-node dist/index.js text "turn on the kitchen lights"
-node dist/index.js say command.wav
-node dist/index.js run             # 24/7 service mode
 ```
 
-Secrets live only in `.env` (gitignored). Your house layout (`voicebridge.yaml`,
-runtime caches under `var/`) is gitignored too.
+Fill in `OPENAI_API_KEY`, `HA_URL`, and `HA_TOKEN` in `.env`. Enable the desired device entries in `voicebridge.yaml` and substitute an area and light entity from your Home Assistant installation. For a backend check, use a dry run targeting that area.
+
+```sh
+node dist/index.js doctor
+node dist/index.js text "turn on the kitchen lights" --dry-run
+```
+
+Use `node dist/index.js run` for foreground operation or install the service below for continuous operation.
+
+The bridge reads credentials from `.env`. The StickS3 build reads them from `firmware/sticks3/secrets.yaml`. Git ignores both files, the private `voicebridge.yaml`, and runtime data under `var/`.
 
 - **HA token**: mint a long-lived access token from an **admin** HA user
   (registry-change subscriptions require admin).
-- **OpenAI key**: use a dedicated project with a monthly budget cap. With no
-  audio output, a spoken command costs well under $0.001.
+- Realtime and delegate requests use the configured OpenAI project. Command telemetry includes token usage.
 
 ## Satellite1 connection and ownership
 
@@ -80,7 +79,7 @@ the key is never copied into YAML:
 ```yaml
 satellites:
   satellite1-aabbcc:
-    host: 192.168.20.135
+    host: satellite1-aabbcc.local
     port: 6053
     ha_entry_id: 01EXAMPLECONFIGENTRYID
     area: Kitchen # optional; used as the command's default area
@@ -94,9 +93,14 @@ HA connection remain available. Re-enable the Assist Satellite entity whenever
 you want Home Assistant to own the microphone again.
 
 The wake word is chosen on the device, not here — the bridge handles whatever
-utterance follows it. `firmware/` builds stock Satellite1 firmware plus an
-overlay adding the **"computer"** wake word and a Home Assistant switch per
-wake word; see `firmware/README.md`.
+utterance follows it. The custom firmware enables **"Hey Robot"** on a fresh
+device. Existing devices keep their wake-word switches across updates. The
+service reads the active models from the satellite after subscribing and logs
+them under `satellite wake words`. See [firmware/README.md](firmware/README.md).
+
+## M5Stack StickS3 push-to-talk
+
+The example configuration includes a `sticks3-ptt` entry. Set its area and optional `tap_light_entity`, and put the stick's ESPHome API key in the bridge's `STICKS3_PTT_ENCRYPTION_KEY`. Hold the front button to speak and release it to send. The stick reports its microphone owner even while idle. [Firmware and pairing](firmware/sticks3/README.md)
 
 ## Intent, tone, and taking a hint
 
@@ -278,7 +282,36 @@ Headline metric: **speech→action = T8 − T3**. Console per command:
 (auto-recycled before OpenAI's 60-minute session cap). Benchmark both from the
 JSONL and pick.
 
-## Deployment (launchd on an always-on Mac)
+## Deployment on Linux
+
+The systemd user service runs from `~/voicebridge`. It starts Node from a fixed path so it also works before an interactive login. From the configured checkout, point that path at your installed Node 24 executable.
+
+```sh
+mkdir -p .runtime/node/bin
+test -x .runtime/node/bin/node || ln -s "$(command -v node)" .runtime/node/bin/node
+install -Dm644 deploy/voicebridge.service ~/.config/systemd/user/voicebridge.service
+systemctl --user daemon-reload
+systemctl --user enable --now voicebridge.service
+journalctl --user -u voicebridge.service -f
+```
+
+For startup before login, enable user lingering with `loginctl enable-linger "$USER"`. Use `python3 skills/voicebridge/scripts/status.py` to check the running service and microphone ownership. When moving hosts, transfer the private configuration separately and stop the old bridge before the new host takes over.
+
+## Install the Hermes skill
+
+From this checkout, install the skill in the Hermes profile that operates the Linux bridge. Set `HERMES_HOME` to the desired profile directory for a named profile.
+
+```sh
+skill_dir="${HERMES_HOME:-$HOME/.hermes}/skills/devops/voicebridge"
+install -Dm644 skills/voicebridge/SKILL.md "$skill_dir/SKILL.md"
+install -Dm755 skills/voicebridge/scripts/status.py "$skill_dir/scripts/status.py"
+hermes skills list --enabled-only
+python3 "$skill_dir/scripts/status.py"
+```
+
+Ask Hermes “Is the voice bridge working?” or “Why did the M5 button stop working?” The helper reports the live systemd invocation, Home Assistant connection, and the latest ownership evidence for each device.
+
+## Deployment on macOS
 
 See [deploy/](deploy/): a LaunchDaemon plist (`com.lothal.voicebridge`),
 `install.sh` (build + `launchctl bootstrap`), `deploy.sh` (rsync from a dev

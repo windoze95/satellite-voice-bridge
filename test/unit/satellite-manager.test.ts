@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  LogLevel,
   VoiceAssistantEvent,
   VoiceAssistantSubscribeFlag,
+  type HomeAssistantServiceEvent,
   type LifecycleEvent,
+  type LogEventData,
   type VoiceAssistantAudioData,
   type VoiceAssistantRequest,
 } from 'esphome-client';
@@ -66,6 +69,11 @@ class FakeVoiceApi {
 
   subscribe(flags?: number): void { this.subscribedWith = flags; }
   unsubscribe(): void { this.unsubscribed = true; }
+  configuration = vi.fn(async () => ({
+    activeWakeWords: ['hey_robot'],
+    availableWakeWords: [{ id: 'hey_robot', wakeWord: 'Hey Robot', trainedLanguages: ['en'] }],
+    maxActiveWakeWords: 1,
+  }));
   requests(options?: { signal?: AbortSignal }): AsyncIterable<VoiceAssistantRequest> { return this.requestQueue.iterate(options?.signal); }
   audio(options?: { signal?: AbortSignal }): AsyncIterable<VoiceAssistantAudioData> { return this.audioQueue.iterate(options?.signal); }
   respondToRequest(options?: { error?: boolean; port?: number }): void {
@@ -81,6 +89,7 @@ class FakeVoiceApi {
 class FakeClient {
   readonly voiceAssistant = new FakeVoiceApi();
   readonly lifecycleQueue = new AsyncQueue<LifecycleEvent>();
+  readonly logQueue = new AsyncQueue<LogEventData>();
   disconnected = false;
   capabilities(): { voiceAssistant: { supported: boolean; apiAudio: boolean } } {
     return { voiceAssistant: { supported: true, apiAudio: true } };
@@ -88,11 +97,15 @@ class FakeClient {
   lifecycle(options?: { signal?: AbortSignal }): AsyncIterable<LifecycleEvent> {
     return this.lifecycleQueue.iterate(options?.signal);
   }
+  logs(_level: LogLevel, options: { signal: AbortSignal }): AsyncIterable<LogEventData> {
+    return this.logQueue.iterate(options.signal);
+  }
   async disconnectAsync(): Promise<void> {
     this.disconnected = true;
     this.voiceAssistant.requestQueue.close();
     this.voiceAssistant.audioQueue.close();
     this.lifecycleQueue.close();
+    this.logQueue.close();
   }
 }
 
@@ -139,6 +152,51 @@ async function collect(source: SatelliteAudioSource): Promise<Buffer> {
 }
 
 describe('SatelliteManager', () => {
+  it('separates light taps from held audio and finishes a PTT release with follow-ups enabled', async () => {
+    const taps = new AsyncQueue<HomeAssistantServiceEvent>();
+    const actions = { subscribeServices: vi.fn(), respondToAction: vi.fn() };
+    const client = Object.assign(new FakeClient(), {
+      homeAssistant: actions,
+      stream: (_event: 'homeassistantService', options: { signal: AbortSignal }) => taps.iterate(options.signal),
+    });
+    const toggleLight = vi.fn(async () => {});
+    const voiceSubscribe = vi.spyOn(client.voiceAssistant, 'subscribe');
+    let bytes = 0;
+    const runCommand = vi.fn(async (source: SatelliteAudioSource) => {
+      expect(source.pushToTalk).toBe(true);
+      bytes = (await collect(source)).length;
+      return record('executed');
+    });
+    const manager = new SatelliteManager({
+      satellites: { stick: { ...cfg, pushToTalk: true, deepSleep: true, tapLightEntity: 'light.living_room' } },
+      openClient: async () => client, getEncryptionKey: async () => 'key', logger, toggleLight, runCommand,
+      followUpMs: 6000, maxFollowUps: 3,
+    });
+    await manager.start();
+    try {
+      expect(actions.subscribeServices.mock.invocationCallOrder[0]).toBeLessThan(voiceSubscribe.mock.invocationCallOrder[0]!);
+      const event = { isEvent: false, data: {}, dataTemplate: {}, variables: {}, callId: 7 };
+      taps.push({ ...event, isEvent: true, service: 'esphome.sticks3_power',
+        data: { phase: 'ready', wake: 'tap', cell_mv: '3800', usb: '0', awake_ms: '2000' } });
+      taps.push({ ...event, service: 'light.toggle' }); // Not the firmware's tap action.
+      taps.push({ ...event, service: 'voicebridge.toggle_room_lights' });
+      await vi.waitFor(() => expect(actions.respondToAction).toHaveBeenCalledWith(7, expect.objectContaining({ success: true })));
+      expect(toggleLight.mock.calls).toEqual([['light.living_room']]);
+      expect(runCommand).not.toHaveBeenCalled();
+      client.voiceAssistant.requestQueue.push({ start: true, flags: 0 });
+      await vi.waitFor(() => expect(runCommand).toHaveBeenCalledTimes(1));
+      client.voiceAssistant.audioQueue.push({ data: Buffer.alloc(6400, 1), end: false });
+      await vi.waitFor(() => expect(client.voiceAssistant.audioQueue.drained).toBe(true));
+      client.voiceAssistant.requestQueue.push({ start: false, flags: 0 });
+      await vi.waitFor(() => expect(client.voiceAssistant.events.at(-1)?.type).toBe(VoiceAssistantEvent.RUN_END));
+      expect(bytes).toBeGreaterThan(6400);
+      expect(runCommand).toHaveBeenCalledTimes(1);
+      expect(toggleLight).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.stop();
+    }
+  });
+
   it('claims API audio, streams one utterance, and advances the Satellite lifecycle', async () => {
     const client = new FakeClient();
     const openClient = vi.fn(async () => client) as OpenSatelliteClient;
@@ -367,6 +425,91 @@ describe('SatelliteManager', () => {
     fresh.voiceAssistant.requestQueue.push({ start: true, flags: 0 });
     await vi.waitFor(() => expect(fresh.voiceAssistant.responses).toEqual([undefined]));
     await manager.stop();
+  });
+
+  it('reclaims a busy microphone on the same socket and accepts an owner with all wake words disabled', async () => {
+    const client = new FakeClient();
+    const openClient = vi.fn(async () => client);
+    const subscribe = vi.spyOn(client.voiceAssistant, 'subscribe');
+    const log = new Logger({ level: 'error', console: false });
+    const info = vi.spyOn(log, 'info');
+    client.voiceAssistant.configuration
+      .mockResolvedValueOnce({ activeWakeWords: [], availableWakeWords: [], maxActiveWakeWords: 0 })
+      .mockRejectedValueOnce(new Error('configuration timed out'))
+      .mockResolvedValue({ activeWakeWords: [], availableWakeWords: [], maxActiveWakeWords: 1 });
+    const manager = new SatelliteManager({
+      satellites: { satellite: cfg }, logger: log, openClient, getEncryptionKey: async () => 'key',
+      reconnectBaseMs: 10, reconnectCapMs: 20, runCommand: async () => record('no_action'),
+    });
+    try {
+      await manager.start();
+      expect(info).not.toHaveBeenCalledWith('satellite connected', expect.anything());
+      await vi.waitFor(() => expect(info).toHaveBeenCalledWith('satellite connected',
+        expect.objectContaining({ microphone: 'verified', evidence: 'device configuration' })));
+      expect(openClient).toHaveBeenCalledTimes(1);
+      expect(subscribe).toHaveBeenCalledTimes(3);
+      expect(info).toHaveBeenCalledWith('satellite wake words', { satellite: 'satellite', active: [] });
+    } finally { await manager.stop(); }
+  });
+
+  it('verifies the PTT owner by socket identity and retries after the prior session is released', async () => {
+    const client = new FakeClient();
+    const log = new Logger({ level: 'error', console: false });
+    const info = vi.spyOn(log, 'info');
+    const warn = vi.spyOn(log, 'warn');
+    let current: string | undefined = 'prior-bridge';
+    const openClient = vi.fn<OpenSatelliteClient>(async ({ clientId }) => {
+      vi.spyOn(client.voiceAssistant, 'subscribe').mockImplementation(() => {
+        if (!current) { current = clientId; return; }
+        const diagnostic = (requester: string) => ({
+          level: LogLevel.ERROR,
+          message: 'Multiple API Clients attempting to connect to Voice Assistant\n  Current client: ' +
+            current + ' (192.0.2.1)\n  New client: ' + requester + ' (192.0.2.1)',
+        });
+        client.logQueue.push(diagnostic('some-other-connection'));
+        client.logQueue.push(diagnostic(clientId));
+      });
+      return client;
+    });
+    const manager = new SatelliteManager({
+      satellites: { stick: { ...cfg, pushToTalk: true } }, logger: log, openClient,
+      getEncryptionKey: async () => 'key', runCommand: async () => record('no_action'),
+      reconnectBaseMs: 20, reconnectCapMs: 30,
+    });
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith('satellite microphone claim pending',
+        expect.objectContaining({ error: 'Microphone held by prior-bridge' })));
+      expect(info).not.toHaveBeenCalledWith('satellite connected', expect.anything());
+      current = undefined;
+      await vi.waitFor(() => expect(info).toHaveBeenCalledWith('satellite connected',
+        expect.objectContaining({ microphone: 'verified', client_id: current, evidence: 'device owner report' })));
+      expect(openClient).toHaveBeenCalledTimes(1);
+      expect(client.voiceAssistant.configuration).not.toHaveBeenCalled();
+    } finally { await manager.stop(); }
+  });
+
+  it('keeps the bridge running and claims audio when an offline satellite first comes online', async () => {
+    const client = new FakeClient();
+    const openClient = vi.fn<OpenSatelliteClient>()
+      .mockRejectedValueOnce(new Error('EHOSTUNREACH'))
+      .mockResolvedValue(client);
+    const manager = new SatelliteManager({
+      satellites: { first: cfg },
+      logger,
+      getEncryptionKey: async () => Buffer.alloc(32, 11).toString('base64'),
+      openClient,
+      reconnectBaseMs: 15,
+      runCommand: async () => record('no_action'),
+    });
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(client.voiceAssistant.subscribedWith).toBe(VoiceAssistantSubscribeFlag.API_AUDIO));
+      expect(openClient).toHaveBeenCalledTimes(2);
+      expect(client.voiceAssistant.configuration).toHaveBeenCalledOnce();
+    } finally {
+      await manager.stop();
+    }
   });
 
   it('keeps retrying a satellite that is still rebooting', async () => {

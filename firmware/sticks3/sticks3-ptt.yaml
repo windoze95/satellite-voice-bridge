@@ -1,0 +1,323 @@
+substitutions:
+  room_label: "Living Room"
+  font_regular: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+  font_bold: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+esphome:
+  name: sticks3-ptt
+  friendly_name: "${room_label} StickS3"
+  includes:
+    - sticks3_idle.h
+  on_boot:
+    - priority: 850
+      then:
+        - lambda: |-
+            sticks3_idle::keep_power_led_off(*id(pmic));
+            // PYG0 reads the charger's active-low status. PYG2 supplies the
+            // codec and LCD. Keep the PYG3 speaker amp off.
+            auto update = [&](uint8_t reg, uint8_t clear, uint8_t set) {
+              for (int attempt = 0; attempt < 4; ++attempt) {
+                uint8_t old;
+                if (id(pmic).read_byte(reg, &old) &&
+                    id(pmic).write_byte(reg, (old & ~clear) | set)) return true;
+                delay(5);  // The first transaction wakes a sleeping M5PM1.
+              }
+              ESP_LOGE("power", "M5PM1 register 0x%02x failed", reg);
+              return false;
+            };
+            if (!update(0x16, 0xf3, 0) || !update(0x11, 0x0c, 0x04) ||
+                !update(0x13, 0x0c, 0) || !update(0x10, 0x01, 0x0c)) return;
+            delay(100);
+    - priority: -100
+      then:
+        - lambda: sticks3_idle::setup(id(front_pin).get_pin(), id(side_pin).get_pin());
+        - script.execute: screen_timer
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_PM_ENABLE: "y"
+      CONFIG_FREERTOS_USE_TICKLESS_IDLE: "y"
+      CONFIG_PM_LIGHT_SLEEP_CALLBACKS: "y"
+      CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION: "y"
+psram:
+  mode: octal
+  speed: 80MHz
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: light
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_key
+
+i2c:
+  sda: GPIO47
+  scl: GPIO48
+  frequency: 100kHz
+i2c_device:
+  - id: pmic
+    address: 0x6e
+audio_dac:
+  - platform: es8311
+    id: codec
+    use_microphone: false  # ESPHome's ES8311 driver uses this flag to select PDM. This mic is analog.
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    mic_gain: 24DB
+i2s_audio:
+  i2s_lrclk_pin: GPIO15
+  i2s_bclk_pin: GPIO17
+  i2s_mclk_pin: GPIO18
+microphone:
+  - platform: i2s_audio
+    id: stick_mic
+    adc_type: external
+    i2s_din_pin: GPIO16
+    pdm: false
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+
+globals:
+  - { id: screen_awake, type: bool, initial_value: 'false' }
+  - { id: battery_power_label, type: std::string }
+  - { id: press_armed, type: bool, initial_value: 'false' }
+  - { id: press_start, type: uint32_t, initial_value: '0' }
+  - { id: held, type: bool, initial_value: 'false' }
+  - { id: listening, type: bool, initial_value: 'false' }
+  - { id: command_started, type: uint32_t, initial_value: '0' }
+  - { id: notice, type: std::string }
+  - { id: notice_time, type: uint32_t, initial_value: '0' }
+
+sensor:
+  - platform: template
+    id: battery_level
+    name: Battery
+    device_class: battery
+    state_class: measurement
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      sticks3_idle::report();
+      sticks3_idle::keep_power_led_off(*id(pmic));
+      // M5PM1 registers 0x22..0x25 contain battery and VIN millivolts, little endian.
+      uint8_t volts[4];
+      id(battery_power_label).clear();
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        if (id(pmic).read_bytes(0x22, volts, sizeof(volts))) {
+          const int battery_mv = volts[0] | (volts[1] << 8);
+          const int usb_mv = volts[2] | (volts[3] << 8);
+          if (usb_mv > 4200) {
+            uint8_t inputs;
+            const bool charging = id(pmic).read_byte(0x12, &inputs) && !(inputs & 0x01);
+            id(battery_power_label) = charging ? "CHG " : "USB ";
+          }
+          if (battery_mv < 2500 || battery_mv > 4400) return NAN;
+          // Same voltage-based estimate used by M5Unified for StickS3.
+          const int percent = std::clamp((battery_mv - 3300) / 8, 0, 100);
+          ESP_LOGD("battery", "%d mV, %d%%, VIN %d mV", battery_mv, percent, usb_mv);
+          return percent;
+        }
+        delay(2);  // A sleeping PMIC may NACK the first read.
+      }
+      return NAN;
+
+voice_assistant:
+  id: voice
+  microphone: stick_mic
+  use_wake_word: false
+  on_listening:
+    - lambda: |-
+        id(listening) = id(front).state && id(held);
+        id(command_started) = millis();
+  on_end:
+    - lambda: |-
+        id(listening) = false;
+        id(command_started) = 0;
+    - if:
+        condition: { lambda: 'return id(screen_awake);' }
+        then:
+          - script.execute: screen_timer
+  on_error:
+    - lambda: |-
+        id(listening) = false;
+        id(command_started) = 0;
+        id(notice) = "Try again";
+        id(notice_time) = millis();
+  on_client_disconnected:
+    - lambda: |-
+        id(listening) = false;
+        id(command_started) = 0;
+
+script:
+  - id: screen_timer
+    mode: restart
+    then:
+      - if:
+          condition: { lambda: 'return !id(screen_awake);' }
+          then:
+            - lambda: sticks3_idle::keep_awake();
+            - component.update: battery_level
+            - lambda: id(screen_awake) = true;
+            - component.resume: lcd
+            - component.update: lcd
+            - output.set_level: { id: backlight, level: 40% }
+            - logger.log: "Display awake"
+      - delay: 15s
+      - wait_until:
+          lambda: |-
+            return !id(front).state &&
+              (!id(command_started) || millis() - id(command_started) >= 32000);
+      - output.turn_off: backlight
+      - component.suspend: lcd
+      - lambda: id(screen_awake) = false;
+      - logger.log: "Display backlight off"
+      - lambda: sticks3_idle::allow_sleep();
+  - id: recognize_hold
+    then:
+      - delay: 400ms
+      - lambda: id(held) = true;
+      - if:
+          condition:
+            and:
+              - voice_assistant.connected:
+              - not: { voice_assistant.is_running: {} }
+              - lambda: return id(command_started) == 0 || millis() - id(command_started) > 32000;
+          then:
+            - voice_assistant.start:
+                silence_detection: false
+  - id: toggle_room
+    then:
+      - homeassistant.action:
+          action: voicebridge.toggle_room_lights
+          on_success:
+            - lambda: |-
+                id(notice) = "Lights toggled";
+                id(notice_time) = millis();
+          on_error:
+            - lambda: |-
+                id(notice) = "Lights offline";
+                id(notice_time) = millis();
+
+binary_sensor:
+  - platform: gpio
+    id: front
+    pin: { id: front_pin, number: GPIO11, inverted: true, mode: INPUT_PULLUP }
+    # GPIO light-sleep wake uses a low level. Read both edges in the normal
+    # 16 ms component loop so the waking press follows the same debounce path.
+    use_interrupt: false
+    filters:
+      - delayed_on_off: 20ms
+    on_press:
+      - lambda: |-
+          id(press_armed) = true;
+          id(press_start) = millis();
+          id(held) = false;
+      - script.execute: recognize_hold
+      - script.execute: screen_timer
+    on_release:
+      - script.stop: recognize_hold
+      - if:
+          condition:
+            lambda: return id(press_armed) && !id(held) && millis() - id(press_start) < 400;
+          then:
+            - if:
+                condition: voice_assistant.connected
+                then:
+                  - script.execute: toggle_room
+          else:
+            - if:
+                condition: voice_assistant.is_running
+                then:
+                  - voice_assistant.stop:
+      - lambda: |-
+          id(press_armed) = false;
+          id(held) = false;
+          id(listening) = false;
+      - script.execute: screen_timer
+  - platform: gpio
+    id: side_key
+    pin: { id: side_pin, number: GPIO12, inverted: true, mode: INPUT_PULLUP }
+    use_interrupt: false
+    filters:
+      - delayed_on_off: 20ms
+    on_press:
+      - script.execute: screen_timer
+
+spi:
+  clk_pin: GPIO40
+  mosi_pin: GPIO39
+output:
+  - platform: ledc
+    pin: GPIO38
+    id: backlight
+font:
+  - file: ${font_regular}
+    id: small_text
+    size: 16
+  - file: ${font_bold}
+    id: large_text
+    size: 25
+display:
+  - platform: mipi_spi
+    id: lcd
+    model: ST7789V
+    cs_pin: GPIO41
+    dc_pin: GPIO45
+    reset_pin: GPIO21
+    data_rate: 20MHz
+    dimensions: { width: 135, height: 240, offset_width: 52, offset_height: 40 }
+    rotation: 90
+    invert_colors: true
+    auto_clear_enabled: false
+    update_interval: 100ms
+    lambda: |-
+      if (!id(screen_awake)) return;
+      const bool online = id(voice).get_api_connection() != nullptr;
+      std::string title = "Ready";
+      const char *hint = "Tap lights   /   Hold to talk";
+      Color accent(76, 204, 166);
+      if (!online) {
+        title = "Connecting";
+        hint = "Waiting for bridge";
+        accent = Color(229, 167, 76);
+      } else if (id(listening) && id(front).state) {
+        title = "Speak now";
+        hint = "Release to send";
+      } else if (id(command_started) && millis() - id(command_started) < 32000) {
+        title = "Working";
+        hint = "Voice bridge";
+      } else if (id(held) && id(voice).is_running()) {
+        title = "Opening mic";
+        hint = "Keep holding";
+      } else if (!id(notice).empty() && millis() - id(notice_time) < 1400) {
+        title = id(notice);
+      }
+      static std::string last;
+      static int last_percent = -2;
+      static std::string last_power;
+      const int percent = std::isfinite(id(battery_level).state) ? int(id(battery_level).state) : -1;
+      const auto &power = id(battery_power_label);
+      if (title == last && percent == last_percent && power == last_power) return;
+      last = title;
+      last_percent = percent;
+      last_power = power;
+      it.fill(Color::BLACK);
+      it.print(12, 9, id(small_text), accent, "${room_label}");
+      const Color gauge = percent >= 0 && percent <= 15 ? Color(245, 159, 76) : Color::WHITE;
+      const auto label = power + (percent < 0 ? "--%" : std::to_string(percent) + "%");
+      it.print(203, 9, id(small_text), gauge, TextAlign::TOP_RIGHT, label.c_str());
+      it.rectangle(209, 13, 22, 12, gauge);
+      it.filled_rectangle(231, 16, 2, 6, gauge);
+      if (percent > 0) it.filled_rectangle(211, 15, (percent * 18 + 99) / 100, 8, gauge);
+      it.print(12, 44, id(large_text), Color::WHITE, title.c_str());
+      it.print(12, 98, id(small_text), Color::WHITE, hint);

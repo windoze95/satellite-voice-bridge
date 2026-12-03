@@ -14,6 +14,8 @@
 
 micro_wake_word:
   models:
+    - model: common/wake_words/computuh.json
+      id: computuh
     - model: common/wake_words/hey_computer.json
       id: hey_computer
     - model: common/wake_words/hey_robot.json
@@ -59,14 +61,28 @@ select:
           id(computer).set_probability_cutoff(209);       // 0.82
         }
 
+# Computuh retains its calibrated manifest cutoff (0.99) at every legacy
+# sensitivity setting. Do not tune gain or cutoff during the baseline trial.
 switch:
+  - platform: template
+    id: wake_word_computuh
+    name: "Wake word: Computuh"
+    icon: "mdi:account-voice"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - micro_wake_word.enable_model: computuh
+    turn_off_action:
+      - micro_wake_word.disable_model: computuh
+
   - platform: template
     id: wake_word_hey_computer
     name: "Wake word: Hey Computer"
     icon: "mdi:account-voice"
     entity_category: config
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
+    restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
       - micro_wake_word.enable_model: hey_computer
     turn_off_action:
@@ -78,7 +94,7 @@ switch:
     icon: "mdi:robot"
     entity_category: config
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: RESTORE_DEFAULT_ON
     turn_on_action:
       - micro_wake_word.enable_model: hey_robot
     turn_off_action:
@@ -102,7 +118,7 @@ switch:
     icon: "mdi:account-voice"
     entity_category: config
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
+    restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
       - micro_wake_word.enable_model: hey_jarvis
     turn_off_action:
@@ -159,3 +175,10 @@ voice_assistant:
           - micro_wake_word.enable_model: okay_nabu
         else:
           - micro_wake_word.disable_model: okay_nabu
+    - if:
+        condition:
+          switch.is_on: wake_word_computuh
+        then:
+          - micro_wake_word.enable_model: computuh
+        else:
+          - micro_wake_word.disable_model: computuh

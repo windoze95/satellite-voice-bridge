@@ -4,6 +4,7 @@ import type { AudioSource } from './source.js';
 const DEFAULT_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 
 export interface SatelliteAudioSourceOptions {
+  pushToTalk?: boolean;
   /** Called once when OpenAI VAD first detects speech. */
   onSpeechStarted?: () => void;
   /** Called once when OpenAI VAD (or pipeline cleanup) tells the satellite to stop its microphone. */
@@ -41,6 +42,10 @@ export class SatelliteAudioSource implements AudioSource {
   /** False once this turn is closed, so the run buffers audio for the next one. */
   get accepting(): boolean {
     return !this.ended && !this.stopped;
+  }
+
+  get pushToTalk(): boolean {
+    return this.opts.pushToTalk === true;
   }
 
   get expired(): boolean {

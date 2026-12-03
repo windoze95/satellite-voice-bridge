@@ -37,6 +37,7 @@ export type ConversationItem =
 export type ClientEvent =
   | { type: 'session.update'; session: SessionConfig }
   | { type: 'input_audio_buffer.append'; audio: string }
+  | { type: 'input_audio_buffer.clear' }
   | { type: 'input_audio_buffer.commit' }
   | { type: 'conversation.item.create'; item: ConversationItem }
   | { type: 'conversation.item.delete'; item_id: string }

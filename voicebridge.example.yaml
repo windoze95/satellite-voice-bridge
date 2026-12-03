@@ -68,10 +68,16 @@ delegate:
 satellites: {}
 # satellites:
 #   satellite1-aabbcc:
-#     host: 192.168.20.135
+#     host: satellite1-aabbcc.local
 #     port: 6053
 #     ha_entry_id: 01EXAMPLECONFIGENTRYID
 #     area: Kitchen
+#   sticks3-ptt:
+#     host: sticks3-ptt.local
+#     area: Living Room
+#     push_to_talk: true
+#     tap_light_entity: light.living_room
+#     encryption_key_env: STICKS3_PTT_ENCRYPTION_KEY
 # For a custom ESPHome build not managed by HA, point at an environment
 # variable instead: encryption_key_env: SATELLITE1_ENCRYPTION_KEY
 

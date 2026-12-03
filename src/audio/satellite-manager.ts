@@ -1,8 +1,15 @@
+import { randomBytes } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import {
+  LogLevel,
   openEspHomeClient,
   VoiceAssistantEvent,
   VoiceAssistantSubscribeFlag,
+  type HomeAssistantApi,
+  type HomeAssistantServiceEvent,
   type LifecycleEvent,
+  type LogEventData,
+  type VoiceAssistantConfiguration,
   type VoiceAssistantAudioData,
   type VoiceAssistantEventData,
   type VoiceAssistantRequest,
@@ -15,6 +22,7 @@ import { SatelliteAudioSource } from './satellite-source.js';
 interface VoiceAssistantApiLike {
   subscribe(flags?: number): void;
   unsubscribe(): void;
+  configuration(options: { refresh: boolean; signal: AbortSignal }): Promise<VoiceAssistantConfiguration>;
   requests(options?: { signal?: AbortSignal }): AsyncIterable<VoiceAssistantRequest>;
   audio(options?: { signal?: AbortSignal }): AsyncIterable<VoiceAssistantAudioData>;
   respondToRequest(options?: { error?: boolean; port?: number }): void;
@@ -22,7 +30,10 @@ interface VoiceAssistantApiLike {
 }
 
 interface SatelliteClientLike {
+  homeAssistant?: Pick<HomeAssistantApi, 'subscribeServices' | 'respondToAction'>;
+  stream?(event: 'homeassistantService', options: { signal: AbortSignal }): AsyncIterable<HomeAssistantServiceEvent>;
   voiceAssistant: VoiceAssistantApiLike;
+  logs(level: LogLevel, options: { signal: AbortSignal }): AsyncIterable<LogEventData>;
   capabilities(): { voiceAssistant: { supported: boolean; apiAudio: boolean } };
   lifecycle(options?: { signal?: AbortSignal }): AsyncIterable<LifecycleEvent>;
   disconnectAsync(): Promise<void>;
@@ -30,10 +41,12 @@ interface SatelliteClientLike {
 
 export interface SatelliteConnectOptions {
   id: string;
+  clientId: string;
   host: string;
   port: number;
   psk: string;
   logger: Logger;
+  deepSleep?: boolean;
 }
 
 export type OpenSatelliteClient = (options: SatelliteConnectOptions) => Promise<SatelliteClientLike>;
@@ -44,6 +57,7 @@ export interface SatelliteManagerOptions {
   getEncryptionKey: (entryId: string) => Promise<string>;
   runCommand: (source: SatelliteAudioSource, opts: { followUpIndex: number }) => Promise<CommandRecord>;
   openClient?: OpenSatelliteClient;
+  toggleLight?: (entityId: string) => Promise<void>;
   /** Reconnect backoff, first attempt. Doubles to reconnectCapMs. */
   reconnectBaseMs?: number;
   reconnectCapMs?: number;
@@ -57,16 +71,19 @@ export interface SatelliteManagerOptions {
 
 interface Connection {
   id: string;
+  clientId: string;
   cfg: SatelliteConfig;
   client: SatelliteClientLike;
   abort: AbortController;
   tasks: Promise<void>[];
   /** Set once this connection has been retired, so its pumps stop respawning it. */
   dead: boolean;
+  microphoneClaimed: boolean;
 }
 
 interface ActiveRun {
   satelliteId: string;
+  pushToTalk: boolean;
   api: VoiceAssistantApiLike;
   /** The turn currently consuming audio; null between turns. */
   current: SatelliteAudioSource | null;
@@ -144,7 +161,7 @@ export class SatelliteManager {
     for (const connection of this.connections) {
       connection.abort.abort();
       try {
-        connection.client.voiceAssistant.unsubscribe();
+        if (connection.microphoneClaimed) connection.client.voiceAssistant.unsubscribe();
       } catch {
         // The socket may already be gone.
       }
@@ -159,14 +176,31 @@ export class SatelliteManager {
     const host = cfg.host;
     if (!host) return;
     const psk = await this.resolveEncryptionKey(id, cfg);
-    const client = await (this.opts.openClient ?? openRealClient)({ id, host, port: cfg.port, psk, logger: this.opts.logger });
+    if (this.stopping) return;
+    // Distinguish this socket from a previous bridge process on the same host.
+    const clientId = 'voicebridge-' + randomBytes(6).toString('hex');
+    let client: SatelliteClientLike;
+    try {
+      client = await (this.opts.openClient ?? openRealClient)({
+        id, clientId, host, port: cfg.port, psk, logger: this.opts.logger, deepSleep: cfg.deepSleep,
+      });
+    } catch (err) {
+      this.scheduleReconnect(id, cfg, err);
+      return;
+    }
+    if (this.stopping) {
+      await client.disconnectAsync();
+      return;
+    }
     const capabilities = client.capabilities().voiceAssistant;
     if (!capabilities.supported || !capabilities.apiAudio) {
       await client.disconnectAsync();
       throw new Error(`Satellite ${id} does not advertise ESPHome voice-assistant API audio support`);
     }
 
-    const connection: Connection = { id, cfg, client, abort: new AbortController(), tasks: [], dead: false };
+    const connection: Connection = {
+      id, clientId, cfg, client, abort: new AbortController(), tasks: [], dead: false, microphoneClaimed: false,
+    };
     this.connections.push(connection);
     const api = client.voiceAssistant;
     connection.tasks.push(
@@ -174,9 +208,61 @@ export class SatelliteManager {
       this.pumpAudio(connection),
       this.pumpLifecycle(connection),
     );
-    api.subscribe(VoiceAssistantSubscribeFlag.API_AUDIO);
+    if (cfg.tapLightEntity && this.opts.toggleLight && client.homeAssistant && client.stream) {
+      connection.tasks.push(this.pumpLightTaps(connection, cfg.tapLightEntity,
+        client.stream('homeassistantService', { signal: connection.abort.signal }), client.homeAssistant, this.opts.toggleLight));
+      client.homeAssistant.subscribeServices();
+    }
+    // Arm the action stream before claiming voice: a waking stick can send a saved tap immediately.
     this.attempts.delete(id);
-    this.opts.logger.info('satellite connected', { satellite: id, host, port: cfg.port });
+    connection.tasks.push(this.claimMicrophone(connection));
+  }
+
+  private async claimMicrophone(connection: Connection): Promise<void> {
+    const { client, cfg, clientId, id, abort: { signal } } = connection;
+    const cap = this.opts.reconnectCapMs ?? 30_000;
+    let delay = Math.min(this.opts.reconnectBaseMs ?? 1000, cap);
+    while (!signal.aborted && !connection.microphoneClaimed) {
+      try {
+        if (cfg.pushToTalk) {
+          await confirmPushToTalkOwner(client, clientId, signal);
+          this.markMicrophoneClaimed(connection, 'device owner report');
+        } else {
+          client.voiceAssistant.subscribe(VoiceAssistantSubscribeFlag.API_AUDIO);
+          const config = await client.voiceAssistant.configuration({ refresh: true, signal });
+          if (signal.aborted) return;
+          // A non-owner gets an empty configuration. An owner still sees the
+          // installed models and capacity when the user disables every wake word.
+          if (!config.maxActiveWakeWords && !config.availableWakeWords.length && !config.activeWakeWords.length) {
+            throw new Error('Device returned no microphone-owner configuration');
+          }
+          this.markMicrophoneClaimed(connection, 'device configuration');
+          this.opts.logger.info('satellite wake words', { satellite: id, active: config.activeWakeWords });
+        }
+        return;
+      } catch (err) {
+        if (signal.aborted || connection.microphoneClaimed) return;
+        this.opts.logger.warn('satellite microphone claim pending', {
+          satellite: id, client_id: clientId, retry_in_ms: delay, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      try {
+        await wait(delay, undefined, { signal });
+      } catch (err) {
+        if (signal.aborted) return;
+        throw err;
+      }
+      delay = Math.min(cap, delay * 2);
+    }
+  }
+
+  private markMicrophoneClaimed(connection: Connection, evidence: string): void {
+    if (connection.abort.signal.aborted || connection.microphoneClaimed) return;
+    connection.microphoneClaimed = true;
+    this.opts.logger.info('satellite connected', {
+      satellite: connection.id, host: connection.cfg.host, port: connection.cfg.port,
+      microphone: 'verified', evidence, client_id: connection.clientId,
+    });
   }
 
   /**
@@ -188,37 +274,43 @@ export class SatelliteManager {
    * quiet — while the wake word does nothing, until someone restarts it. A
    * device reboot or a Wi-Fi blip was enough.
    */
-  private scheduleReconnect(connection: Connection): void {
+  private retireConnection(connection: Connection): void {
     if (this.stopping || connection.dead) return;
     connection.dead = true;
     connection.abort.abort();
     void Promise.resolve(connection.client.disconnectAsync()).catch(() => undefined);
     const index = this.connections.indexOf(connection);
     if (index >= 0) this.connections.splice(index, 1);
+    this.scheduleReconnect(connection.id, connection.cfg);
+  }
 
-    const attempt = this.attempts.get(connection.id) ?? 0;
-    this.attempts.set(connection.id, attempt + 1);
+  private scheduleReconnect(id: string, cfg: SatelliteConfig, error?: unknown): void {
+    if (this.stopping) return;
+    const attempt = this.attempts.get(id) ?? 0;
+    const report = !cfg.deepSleep || attempt === 0;
+    if (error !== undefined && report) {
+      this.opts.logger.warn('satellite connection failed', {
+        satellite: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    this.attempts.set(id, attempt + 1);
     const base = this.opts.reconnectBaseMs ?? 1000;
-    const cap = this.opts.reconnectCapMs ?? 30_000;
+    const cap = this.opts.reconnectCapMs ?? (cfg.deepSleep ? 1500 : 30_000);
     const delay = Math.min(cap, base * 2 ** attempt);
 
-    this.opts.logger.info('satellite reconnecting', {
-      satellite: connection.id,
-      attempt: attempt + 1,
-      in_ms: delay,
-    });
+    if (report) {
+      this.opts.logger.info('satellite reconnecting', {
+        satellite: id,
+        attempt: attempt + 1,
+        in_ms: delay,
+      });
+    }
 
     const timer = setTimeout(() => {
       this.timers.delete(timer);
       if (this.stopping) return;
-      this.connect(connection.id, connection.cfg).catch((err: unknown) => {
-        this.opts.logger.warn('satellite reconnect failed', {
-          satellite: connection.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        // Keep trying: a satellite that is merely rebooting will be back.
-        this.scheduleReconnect({ ...connection, dead: false });
-      });
+      this.connect(id, cfg).catch((err: unknown) => this.scheduleReconnect(id, cfg, err));
     }, delay);
     // Referenced on purpose: while a satellite is away this is the only thing
     // keeping the service's event loop alive between commands.
@@ -238,19 +330,59 @@ export class SatelliteManager {
   private async pumpRequests(connection: Connection, api: VoiceAssistantApiLike): Promise<void> {
     try {
       for await (const request of api.requests({ signal: connection.abort.signal })) {
-        if (request.start) this.beginRun(connection.id, api);
-        else if (this.active?.satelliteId === connection.id) {
-          this.active.current?.fail(new Error('Satellite cancelled the active voice request'));
+        if (connection.abort.signal.aborted) return;
+        if (request.start) {
+          this.markMicrophoneClaimed(connection, 'device voice request');
+          this.beginRun(connection.id, api);
+        } else if (this.active?.satelliteId === connection.id) {
+          if (this.active.pushToTalk) this.active.current?.end();
+          else this.active.current?.fail(new Error('Satellite cancelled the active voice request'));
         }
       }
     } catch (err) {
-      if (!connection.abort.signal.aborted) this.handleConnectionFailure(connection.id, err);
+      this.handleConnectionFailure(connection, err);
+    }
+  }
+
+  private async pumpLightTaps(
+    connection: Connection, entityId: string, events: AsyncIterable<HomeAssistantServiceEvent>,
+    api: Pick<HomeAssistantApi, 'respondToAction'>, toggle: (entity: string) => Promise<void>,
+  ): Promise<void> {
+    try {
+      for await (const event of events) {
+        if (connection.abort.signal.aborted) return;
+        if (connection.cfg.deepSleep && event.isEvent && event.service === 'esphome.sticks3_power') {
+          const { phase, wake, cell_mv, usb, awake_ms } = event.data;
+          if ((phase === 'ready' || phase === 'sleep') && ['power', 'side', 'tap', 'hold'].includes(wake ?? '')) {
+            this.opts.logger.info('satellite battery sample', {
+              satellite: connection.id, phase, wake, cell_mv: Number(cell_mv), usb: Number(usb), awake_ms: Number(awake_ms),
+            });
+          }
+          continue;
+        }
+        if (event.isEvent || event.service !== 'voicebridge.toggle_room_lights') continue;
+        // Only the host configuration supplies the target. Never replay a toggle on reconnect.
+        let error: string | undefined;
+        try {
+          await toggle(entityId);
+          this.opts.logger.info('satellite light tap', { satellite: connection.id, entity: entityId });
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+          this.opts.logger.warn('satellite light tap failed', { satellite: connection.id, error });
+        }
+        if (event.callId && !connection.abort.signal.aborted) {
+          api.respondToAction(event.callId, { success: !error, errorMessage: error });
+        }
+      }
+    } catch (err) {
+      this.handleConnectionFailure(connection, err);
     }
   }
 
   private async pumpAudio(connection: Connection): Promise<void> {
     try {
       for await (const chunk of connection.client.voiceAssistant.audio({ signal: connection.abort.signal })) {
+        if (connection.abort.signal.aborted) return;
         const active = this.active;
         if (!active || active.satelliteId !== connection.id) continue;
         const turn = active.current;
@@ -268,17 +400,17 @@ export class SatelliteManager {
         }
       }
     } catch (err) {
-      if (!connection.abort.signal.aborted) this.handleConnectionFailure(connection.id, err);
+      this.handleConnectionFailure(connection, err);
     }
   }
 
   private async pumpLifecycle(connection: Connection): Promise<void> {
     try {
       for await (const event of connection.client.lifecycle({ signal: connection.abort.signal })) {
-        if (event.kind === 'disconnect') this.handleConnectionFailure(connection.id, event.cause);
+        if (event.kind === 'disconnect') this.handleConnectionFailure(connection, event.cause);
       }
     } catch (err) {
-      if (!connection.abort.signal.aborted) this.handleConnectionFailure(connection.id, err);
+      this.handleConnectionFailure(connection, err);
     }
   }
 
@@ -298,6 +430,7 @@ export class SatelliteManager {
 
     const active: ActiveRun = {
       satelliteId,
+      pushToTalk: this.opts.satellites[satelliteId]?.pushToTalk === true,
       api,
       current: null,
       pending: [],
@@ -325,7 +458,7 @@ export class SatelliteManager {
    * when a command fails, or when the chain hits its cap.
    */
   private async driveRun(active: ActiveRun): Promise<void> {
-    const followUpMs = this.opts.followUpMs ?? 0;
+    const followUpMs = active.pushToTalk ? 0 : this.opts.followUpMs ?? 0;
     const maxFollowUps = this.opts.maxFollowUps ?? 0;
 
     try {
@@ -393,6 +526,10 @@ export class SatelliteManager {
   private endRun(active: ActiveRun): void {
     const send = (): void => this.sendSafe(active.api, () => active.api.sendEvent(VoiceAssistantEvent.RUN_END));
     send();
+    if (active.pushToTalk) {
+      this.finishRun(active);
+      return;
+    }
     const rescue = setTimeout(() => {
       this.timers.delete(rescue);
       send();
@@ -415,6 +552,7 @@ export class SatelliteManager {
   private openTurn(active: ActiveRun): SatelliteAudioSource {
     const chaining = (this.opts.followUpMs ?? 0) > 0;
     const source = new SatelliteAudioSource(active.satelliteId, {
+      pushToTalk: active.pushToTalk,
       onSpeechStarted: () => this.sendSafe(active.api, () => active.api.sendEvent(VoiceAssistantEvent.STT_VAD_START)),
       onStop: () => {
         // With chaining off this is the long-proven path: stop the microphone at
@@ -422,7 +560,7 @@ export class SatelliteManager {
         // and let the later RUN_END find it settled in AWAITING_RESPONSE.
         // With chaining on, STT_VAD_END is exactly what we must not send — it
         // would close the microphone the follow-up needs.
-        if (!chaining) this.sendSafe(active.api, () => active.api.sendEvent(VoiceAssistantEvent.STT_VAD_END));
+        if (!chaining && !active.pushToTalk) this.sendSafe(active.api, () => active.api.sendEvent(VoiceAssistantEvent.STT_VAD_END));
       },
     });
     active.current = source;
@@ -458,16 +596,16 @@ export class SatelliteManager {
     return record.outcome === 'executed' || record.outcome === 'dry_run';
   }
 
-  private handleConnectionFailure(satelliteId: string, err: unknown): void {
-    if (this.active?.satelliteId === satelliteId) {
+  private handleConnectionFailure(connection: Connection, err: unknown): void {
+    if (connection.abort.signal.aborted) return;
+    if (this.active?.satelliteId === connection.id) {
       this.active.current?.fail(new Error('Satellite connection closed during the voice request'));
     }
     this.opts.logger.warn('satellite stream closed', {
-      satellite: satelliteId,
+      satellite: connection.id,
       error: err instanceof Error ? err.message : String(err),
     });
-    const connection = this.connections.find((c) => c.id === satelliteId);
-    if (connection) this.scheduleReconnect(connection);
+    this.retireConnection(connection);
   }
 
   private declineRun(api: VoiceAssistantApiLike, message: string): void {
@@ -501,6 +639,32 @@ export class SatelliteManager {
   }
 }
 
+/** The StickS3 has no wake models. On a repeated claim its firmware reports the
+ * current and requesting client names without transferring ownership. Two claims
+ * on this one socket give positive evidence even on an idle, button-only stick. */
+async function confirmPushToTalkOwner(client: SatelliteClientLike, clientId: string, shutdown: AbortSignal): Promise<void> {
+  const reader = new AbortController();
+  const signal = AbortSignal.any([shutdown, reader.signal, AbortSignal.timeout(4000)]);
+  const reportedOwner = (async () => {
+    for await (const { message } of client.logs(LogLevel.ERROR, { signal })) {
+      if (!message.includes('Multiple API Clients') || !message.includes('New client: ' + clientId + ' (')) continue;
+      const owner = message.match(/Current client: ([^\r\n]+?) \(/)?.[1];
+      if (owner) return owner;
+    }
+    throw new Error('Device did not report its microphone owner');
+  })();
+  try {
+    client.voiceAssistant.subscribe(VoiceAssistantSubscribeFlag.API_AUDIO);
+    client.voiceAssistant.subscribe(VoiceAssistantSubscribeFlag.API_AUDIO);
+    const owner = await reportedOwner;
+    if (owner !== clientId) throw new Error('Microphone held by ' + owner);
+  } finally {
+    reader.abort();
+    // Also finish the reader if a synchronous send failed before the await.
+    await reportedOwner.catch(() => undefined);
+  }
+}
+
 async function openRealClient(options: SatelliteConnectOptions): Promise<SatelliteClientLike> {
   const logger = {
     debug: (message: string): void => options.logger.debug(`esphome[${options.id}]: ${message}`),
@@ -512,7 +676,10 @@ async function openRealClient(options: SatelliteConnectOptions): Promise<Satelli
     host: options.host,
     port: options.port,
     psk: options.psk,
-    clientId: 'voicebridge',
+    clientId: options.clientId,
+    // A sleeping remote is expected to be offline. This manager owns its retries
+    // and re-subscribes on the first successful, encrypted connection.
+    ...(options.deepSleep ? { connectTimeoutMs: 3000, maxConstructionRetries: 0, reconnect: false as const } : {}),
     logger,
   });
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Satellite1 voice bridge for Home Assistant
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/voicebridge
+ExecStart=%h/voicebridge/.runtime/node/bin/node %h/voicebridge/dist/index.js run
+Restart=always
+RestartSec=15s
+UMask=0077
+
+[Install]
+WantedBy=default.target

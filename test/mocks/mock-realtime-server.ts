@@ -53,7 +53,7 @@ export class MockRealtimeServer {
     wss.on('connection', (ws, req) => {
       this.lastAuth = req.headers.authorization;
       this.lastModel = new URL(req.url ?? '/', 'http://x').searchParams.get('model') ?? undefined;
-      const state = { audioBytes: 0, speechStarted: false, speechStopped: false };
+      const state = { audioBytes: 0, speechStarted: false, speechStopped: false, manual: false };
       ws.on('message', (raw) => this.onMessage(ws, state, JSON.parse(String(raw)) as Record<string, unknown>));
       this.send(ws, { type: 'session.created', session: { type: 'realtime' } });
     });
@@ -79,11 +79,12 @@ export class MockRealtimeServer {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
   }
 
-  private onMessage(ws: WebSocket, state: { audioBytes: number; speechStarted: boolean; speechStopped: boolean }, msg: Record<string, unknown>): void {
+  private onMessage(ws: WebSocket, state: { audioBytes: number; speechStarted: boolean; speechStopped: boolean; manual: boolean }, msg: Record<string, unknown>): void {
     this.received.push(msg);
     switch (msg.type) {
       case 'session.update':
         this.sessions.push(msg.session as SessionConfig);
+        state.manual = (msg.session as SessionConfig).audio?.input.turn_detection === null;
         if (this.opts.errorOnUpdate) {
           this.send(ws, { type: 'error', error: { type: 'invalid_request_error', message: this.opts.errorOnUpdate } });
         } else {
@@ -96,8 +97,19 @@ export class MockRealtimeServer {
       case 'response.create':
         this.emitResponse(ws);
         return;
+      case 'input_audio_buffer.clear':
+        state.audioBytes = 0;
+        return;
+      case 'input_audio_buffer.commit':
+        this.send(ws, { type: 'input_audio_buffer.committed', item_id: `item_${++this.itemCounter}` });
+        this.send(ws, {
+          type: 'conversation.item.input_audio_transcription.completed',
+          transcript: this.opts.transcript ?? 'mock transcript',
+        });
+        return;
       case 'input_audio_buffer.append': {
         state.audioBytes += Buffer.from(String(msg.audio), 'base64').length;
+        if (state.manual) return;
         if (!state.speechStarted) {
           state.speechStarted = true;
           this.send(ws, { type: 'input_audio_buffer.speech_started', audio_start_ms: 0 });

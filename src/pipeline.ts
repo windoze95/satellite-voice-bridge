@@ -280,7 +280,8 @@ export async function runCommand(
 
   let client: RealtimeClient;
   try {
-    ({ client } = await deps.sessions.acquire(instructions, input.kind === 'audio'));
+    const audioMode = source?.pushToTalk ? 'push_to_talk' : input.kind === 'audio';
+    ({ client } = await deps.sessions.acquire(instructions, audioMode));
   } catch (err) {
     trace.error = `OpenAI session failed: ${err instanceof Error ? err.message : String(err)}`;
     return finishRecord();
@@ -879,10 +880,22 @@ function driveCommand(ctx: DriveContext): Promise<void> {
         client.send({ type: 'response.create' });
       } else {
         void (async () => {
+          let audioBytes = 0;
+          if (input.source.pushToTalk) client.send({ type: 'input_audio_buffer.clear' });
           for await (const frame of input.source.frames()) {
             if (completed) return;
             trace.mark('t2');
+            audioBytes += frame.length;
             client.send({ type: 'input_audio_buffer.append', audio: frame.toString('base64') });
+          }
+          if (completed) return;
+          if (input.source.pushToTalk) {
+            // Realtime requires 100 ms of 24 kHz mono PCM16 for a manual commit.
+            if (audioBytes < 4800) throw new Error('Button released before enough audio was captured');
+            trace.mark('t3');
+            client.send({ type: 'input_audio_buffer.commit' });
+            client.send({ type: 'response.create' });
+            return;
           }
           // Source exhausted: if server VAD never saw an end of speech, don't hang.
           if (!completed && !trace.has('t3')) {

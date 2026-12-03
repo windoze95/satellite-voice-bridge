@@ -1,31 +1,44 @@
 #!/usr/bin/env bash
 # Build (and optionally OTA-flash) the custom Satellite1 firmware:
 # stock FutureProofHomes Satellite1-ESPHome at $TAG plus the overlay/ files
-# (the "computer" wake word and per-wake-word switches).
+# (custom wake words and per-wake-word switches).
 #
 #   firmware/build.sh            # validate + compile only
 #   firmware/build.sh --flash    # compile, then OTA to $DEVICE
 #
-# The stock tag pins ESPHome via its requirements.txt (2026.4.5 for v0.2.0),
-# matching the toolchain that built the firmware currently on the device.
+# The stock tag pins ESPHome via its requirements.txt.
 set -euo pipefail
 
-TAG=v0.2.0
-DEVICE="${DEVICE:-192.168.20.135}"
+case "${1:-}" in
+  "") ;;
+  --flash) : "${DEVICE:?Set DEVICE to your Satellite1 hostname or address for OTA upload}" ;;
+  *) echo "Usage: firmware/build.sh [--flash]" >&2; exit 2 ;;
+esac
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BUILD="$DIR/.build"
+TAG="$(awk '$1 == "esp32_fw_version:" {print $2}' "$DIR/overlay/config/satellite1.wakewords.yaml")"
+STOCK_REVISION=d762ae9e6e7161379ef8489735710fed43f507b0
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid stock firmware tag: $TAG" >&2; exit 1; }
+BUILD="$DIR/.build/$TAG"
 REPO="$BUILD/Satellite1-ESPHome"
-VENV="$BUILD/venv"
 
 mkdir -p "$BUILD"
 if [[ ! -d "$REPO" ]]; then
   git clone --depth 1 --branch "$TAG" https://github.com/FutureProofHomes/Satellite1-ESPHome "$REPO"
 fi
+if [[ "$(git -C "$REPO" rev-parse HEAD)" != "$STOCK_REVISION" ]]; then
+  echo "Expected stock Satellite1 revision $STOCK_REVISION for $TAG" >&2
+  exit 1
+fi
 
-# ESPHome 2026.x needs Python ≥3.11; the macOS system python3 is 3.9.
-PYTHON="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
+# ESPHome 2026.7.3 publishes packages for Python 3.12 through 3.14.
+python_bin="${ESPHOME_PYTHON:-$(command -v python3.13 || command -v python3.12 || command -v python3.14 || command -v python3 || true)}"
+if [[ -z "$python_bin" ]] || ! "$python_bin" -c 'import sys; sys.exit(not (3, 12) <= sys.version_info[:2] <= (3, 14))'; then
+  echo "Set ESPHOME_PYTHON to a Python 3.12, 3.13 or 3.14 interpreter." >&2
+  exit 1
+fi
+VENV="$BUILD/venv-$("$python_bin" -c 'import sys; print(sys.implementation.cache_tag)')"
 if [[ ! -d "$VENV" ]]; then
-  "$PYTHON" -m venv "$VENV"
+  "$python_bin" -m venv "$VENV"
 fi
 # shellcheck disable=SC1091
 source "$VENV/bin/activate"

@@ -6,6 +6,8 @@ export interface AudioSource {
   /** Stable identifier; satellite ids map to areas via the `satellites:` config. */
   readonly id: string;
   readonly kind: 'wav' | 'satellite';
+  /** The physical button release commits this source's audio. */
+  readonly pushToTalk?: boolean;
   /**
    * PCM16 mono 24 kHz frames. The iterator ends when the source is exhausted
    * or stop() is called (e.g. server VAD detected end of speech).

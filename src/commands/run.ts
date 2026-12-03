@@ -2,6 +2,7 @@
 // session when configured). Satellite audio sources plug in here when built.
 import { buildInstructions } from '../context/house-context.js';
 import { SatelliteManager } from '../audio/satellite-manager.js';
+import { flattenLightTargets } from '../policy/light-capabilities.js';
 import { runCommand } from '../pipeline.js';
 import { AppError, createApp, shutdownApp, type App } from './app.js';
 
@@ -46,6 +47,14 @@ export async function run(_args: string[]): Promise<number> {
     satellites: cfg.satellites,
     logger,
     getEncryptionKey: (entryId) => haClient.getESPHomeEncryptionKey(entryId),
+    toggleLight: async (entityId) => {
+      const cache = registry.cache;
+      const state = cache?.statesById.get(entityId)?.state;
+      if (!cache || (state !== 'on' && state !== 'off')) throw new Error(`Light unavailable: ${entityId}`);
+      if (cfg.policy.dryRun) return;
+      app.flourish.cancelFor([entityId, ...flattenLightTargets(cache, [entityId])]);
+      await haClient.callService('light', 'toggle', {}, [entityId]);
+    },
     runCommand: (source, opts) => runCommand(app, { kind: 'audio', source }, { followUpIndex: opts.followUpIndex }),
     followUpMs: cfg.conversation.followUpMs,
     maxFollowUps: cfg.conversation.maxFollowUps,

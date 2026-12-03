@@ -8,10 +8,11 @@ import { CONTROL_DEVICE_TOOL, DELEGATE_TOOL, DISMISS_TOOL } from './tools.js';
 export const AUDIO_SAMPLE_RATE = 24_000;
 /** Recycle warm sessions before the hard 60-minute session cap. */
 const DEFAULT_MAX_AGE_MS = 55 * 60 * 1000;
+type AudioMode = boolean | 'push_to_talk';
 
 export function buildSessionConfig(opts: {
   instructions: string;
-  audio: boolean;
+  audio: AudioMode;
   transcribe: boolean;
   delegate?: boolean;
 }): SessionConfig {
@@ -22,7 +23,7 @@ export function buildSessionConfig(opts: {
     transcription: opts.transcribe ? { model: 'gpt-4o-mini-transcribe', language: 'en' } : null,
     // Defaults are unpublished — set every field explicitly. silence_duration_ms
     // adds directly to speech→action latency; tune from telemetry.
-    turn_detection: {
+    turn_detection: opts.audio === 'push_to_talk' ? null : {
       type: 'server_vad',
       threshold: 0.5,
       prefix_padding_ms: 300,
@@ -68,7 +69,7 @@ export interface AcquiredSession {
 export class SessionManager {
   private warmClient: RealtimeClient | null = null;
   private warmInstructions: string | null = null;
-  private warmAudio = false;
+  private warmAudio: AudioMode = false;
 
   constructor(private readonly opts: SessionManagerOptions) {}
 
@@ -77,7 +78,7 @@ export class SessionManager {
   }
 
   /** Returns a connected, configured client ready for a command. */
-  async acquire(instructions: string, audio: boolean): Promise<AcquiredSession> {
+  async acquire(instructions: string, audio: AudioMode): Promise<AcquiredSession> {
     if (this.opts.mode === 'warm') {
       const existing = this.usableWarmClient();
       if (existing) {

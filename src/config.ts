@@ -24,6 +24,9 @@ const SatelliteSchema = z.union([
     port: 6053,
     ha_entry_id: undefined,
     encryption_key_env: undefined,
+    push_to_talk: undefined,
+    deep_sleep: undefined,
+    tap_light_entity: undefined,
   })),
   z
     .object({
@@ -36,6 +39,9 @@ const SatelliteSchema = z.union([
       // Fallback for custom/static ESPHome configurations. The key itself
       // stays in .env; YAML contains only the environment-variable name.
       encryption_key_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
+      push_to_talk: z.boolean().optional(),
+      deep_sleep: z.boolean().optional(),
+      tap_light_entity: z.string().regex(/^light\.[a-z0-9_]+$/).optional(),
     })
     .strict(),
 ]);
@@ -180,6 +186,9 @@ export interface DelegateConfig {
 }
 
 export interface SatelliteConfig {
+  pushToTalk?: boolean;
+  deepSleep?: boolean;
+  tapLightEntity?: string;
   area: string | undefined;
   host: string | undefined;
   port: number;
@@ -286,6 +295,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = p
         id,
         {
           area: satellite.area,
+          pushToTalk: satellite.push_to_talk,
+          deepSleep: satellite.deep_sleep,
+          tapLightEntity: satellite.tap_light_entity,
           host: satellite.host,
           port: satellite.port,
           haEntryId: satellite.ha_entry_id,

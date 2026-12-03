@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SatelliteAudioSource } from '../../src/audio/satellite-source.js';
 import type { AudioSource } from '../../src/audio/source.js';
 import { WavAudioSource } from '../../src/audio/wav-source.js';
 import { loadConfig } from '../../src/config.js';
@@ -129,6 +130,27 @@ function wavSource(id: string): AudioSource {
 }
 
 describe.skipIf(!hasFfmpeg)('audio pipeline (mock OpenAI VAD + mock HA)', () => {
+  it('waits through a pause and commits once when the PTT source ends', async () => {
+    const { deps, rt, ha } = await makeDeps({
+      speechStopAfterBytes: 4000,
+      responses: [{ functionCalls: [{ arguments: JSON.stringify({ action: 'turn_off', domain: 'light', target: 'lights', area: 'Kitchen' }) }] }],
+      transcript: 'Turn off the kitchen lights',
+    });
+    const source = new SatelliteAudioSource('stick', { pushToTalk: true });
+    const pending = runCommand(deps, { kind: 'audio', source });
+    source.push(Buffer.alloc(6400, 2));
+    source.push(Buffer.alloc(32000));  // A full second of silence while still held.
+    await vi.waitFor(() => expect(rt.received.filter(e => e.type === 'input_audio_buffer.append')).toHaveLength(2));
+    expect(rt.sessions.at(-1)?.audio?.input.turn_detection).toBeNull();
+    expect(rt.received.some(e => e.type === 'response.create')).toBe(false);
+    expect(ha.callServiceCalls).toHaveLength(0);
+    source.push(Buffer.alloc(6400, 4));
+    source.end();
+    expect((await pending).outcome).toBe('executed');
+    expect(rt.received.filter(e => e.type === 'input_audio_buffer.commit')).toHaveLength(1);
+    expect(ha.callServiceCalls).toHaveLength(1);
+  });
+
   it('streams audio, VAD ends speech, function call executes', async () => {
     const args = JSON.stringify({ action: 'turn_off', domain: 'light', target: 'lights', area: 'kitchen' });
     const { deps, rt } = await makeDeps({

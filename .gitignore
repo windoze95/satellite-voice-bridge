@@ -17,3 +17,4 @@ coverage/
 
 # Satellite1 firmware build tree (cloned + generated)
 firmware/.build/
+.runtime/
